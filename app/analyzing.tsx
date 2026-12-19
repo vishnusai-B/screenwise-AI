@@ -15,10 +15,14 @@ import { AnalysisService } from '../services/analysisService';
 import { colors } from '../constants/colors';
 import { spacing, borderRadius, shadows } from '../constants/theme';
 import { PrimaryButton, SecondaryButton } from '../components';
-import { ScreenAnalysisData } from '../types';
+import { ScreenAnalysisData, SelectedImageMetadata } from '../types';
 import { adaptAiDataToResult } from '../services/historyService';
-
 import { startAnalysisAttempt } from '../utils/analysisAttempt';
+
+type Feedback = { image: SelectedImageMetadata; attempt: number } & (
+  | { kind: 'slow' }
+  | { kind: 'error'; message: string }
+);
 
 export default function AnalyzingScreen() {
   const router = useRouter();
@@ -29,8 +33,12 @@ export default function AnalyzingScreen() {
   } = useApp();
 
   const [attempt, setAttempt] = useState(0);
-  const [slow, setSlow] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const current = feedback?.image === selectedImage && feedback?.attempt === attempt ? feedback : null;
+  const errorMessage = !selectedImage
+    ? 'No screenshot selected. Please return and select an image.'
+    : current?.kind === 'error' ? current.message : null;
+  const slow = current?.kind === 'slow';
   const cancelRef = useRef<(() => void) | null>(null);
   const isAnalyzing = errorMessage === null;
 
@@ -43,20 +51,17 @@ export default function AnalyzingScreen() {
   });
 
   useEffect(() => {
-    if (!selectedImage) {
-      setErrorMessage('No screenshot selected. Please return and select an image.');
-      return;
-    }
-
-    setSlow(false);
-    setErrorMessage(null);
+    if (!selectedImage) return;
+    const key = { image: selectedImage, attempt };
     const cancel = startAnalysisAttempt({
       request: (signal) => AnalysisService.analyzeScreen(selectedImage, signal),
-      onSlow: () => setSlow(true),
+      onSlow: () => setFeedback({ ...key, kind: 'slow' }),
       onSuccess: showResult,
-      onError: (err) => setErrorMessage(
-        err instanceof Error && err.message ? err.message : 'An unexpected error occurred during analysis.'
-      ),
+      onError: (err) => setFeedback({
+        ...key,
+        kind: 'error',
+        message: err instanceof Error && err.message ? err.message : 'An unexpected error occurred during analysis.',
+      }),
     });
 
     cancelRef.current = cancel;
