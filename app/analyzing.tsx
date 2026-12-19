@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useEffectEvent, useRef } from 'react';
 import {
   View,
   Text,
@@ -18,12 +18,7 @@ import { PrimaryButton, SecondaryButton } from '../components';
 import { ScreenAnalysisData } from '../types';
 import { adaptAiDataToResult } from '../services/historyService';
 
-const STAGES = [
-  'Uploading screenshot to ScreenWise server...',
-  'Extracting visible text and system elements...',
-  'Analyzing layout and error messages with Gemini AI...',
-  'Structuring simplified explanation and next steps...',
-];
+import { startAnalysisAttempt } from '../utils/analysisAttempt';
 
 export default function AnalyzingScreen() {
   const router = useRouter();
@@ -33,96 +28,46 @@ export default function AnalyzingScreen() {
     setCurrentAnalysis,
   } = useApp();
 
-  const [currentStageIndex, setCurrentStageIndex] = useState(0);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [slow, setSlow] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const cancelRef = useRef<(() => void) | null>(null);
+  const isAnalyzing = errorMessage === null;
 
-  // Prevent duplicate concurrent requests and manage lifecycle
-  const hasTriggeredRef = useRef(false);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const stageIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Receiving a result can update context; that must not restart the request.
+  const showResult = useEffectEvent((data: ScreenAnalysisData) => {
+    const result = adaptAiDataToResult(`curr-${Date.now()}`, data, new Date().toISOString());
+    setLatestAiAnalysis(data);
+    setCurrentAnalysis(result);
+    router.replace('/results');
+  });
 
-  const startAnalysis = async () => {
-    if (isAnalyzing) return;
+  useEffect(() => {
     if (!selectedImage) {
       setErrorMessage('No screenshot selected. Please return and select an image.');
       return;
     }
 
-    try {
-      setIsAnalyzing(true);
-      setErrorMessage(null);
-      setCurrentStageIndex(0);
+    setSlow(false);
+    setErrorMessage(null);
+    const cancel = startAnalysisAttempt({
+      request: (signal) => AnalysisService.analyzeScreen(selectedImage, signal),
+      onSlow: () => setSlow(true),
+      onSuccess: showResult,
+      onError: (err) => setErrorMessage(
+        err instanceof Error && err.message ? err.message : 'An unexpected error occurred during analysis.'
+      ),
+    });
 
-      // Create new AbortController for this attempt
-      abortControllerRef.current = new AbortController();
-
-      // Rotate informational stage indicators while waiting for backend
-      stageIntervalRef.current = setInterval(() => {
-        setCurrentStageIndex((prev) => (prev + 1) % STAGES.length);
-      }, 2000);
-
-      const aiData: ScreenAnalysisData = await AnalysisService.analyzeScreen(
-        selectedImage,
-        abortControllerRef.current.signal
-      );
-
-      // Save structured AI response (Note: never saved to History or cloud automatically; requires explicit user action on Results screen)
-      setLatestAiAnalysis(aiData);
-
-      const adaptedResult = adaptAiDataToResult(
-        `curr-${Date.now()}`,
-        aiData,
-        new Date().toISOString()
-      );
-      setCurrentAnalysis(adaptedResult);
-
-      // Navigate to dedicated results screen
-      router.replace('/results');
-    } catch (err: unknown) {
-      const msg =
-        err instanceof Error ? err.message : 'An unexpected error occurred during analysis.';
-      setErrorMessage(msg);
-    } finally {
-      setIsAnalyzing(false);
-      abortControllerRef.current = null;
-      if (stageIntervalRef.current) {
-        clearInterval(stageIntervalRef.current);
-        stageIntervalRef.current = null;
-      }
-    }
-  };
-
-  useEffect(() => {
-    if (!hasTriggeredRef.current) {
-      hasTriggeredRef.current = true;
-      startAnalysis();
-    }
-
+    cancelRef.current = cancel;
     return () => {
-      // Allow re-triggering if React StrictMode or router remounts this screen
-      hasTriggeredRef.current = false;
-      // Abort in-flight request and clear timer on unmount
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
-      if (stageIntervalRef.current) {
-        clearInterval(stageIntervalRef.current);
-        stageIntervalRef.current = null;
-      }
+      cancel();
+      cancelRef.current = null;
     };
-  }, []);
-
-  const handleRetry = () => {
-    hasTriggeredRef.current = false;
-    startAnalysis();
-  };
+  }, [selectedImage, attempt]);
 
   const handleReturnToPreview = () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
+    cancelRef.current?.();
     router.replace('/preview');
   };
 
@@ -159,20 +104,23 @@ export default function AnalyzingScreen() {
 
         {isAnalyzing ? (
           <>
-            <Text style={styles.title}>Understanding your screen...</Text>
-            <Text style={styles.stageText}>{STAGES[currentStageIndex]}</Text>
+            <Text style={styles.title}>Analyzing your screenshot</Text>
+            <Text style={styles.stageText} accessibilityLiveRegion="polite">
+              {slow ? 'Still waiting for a response.' : 'Waiting for a response.'}
+            </Text>
 
             <View style={styles.stagesIndicatorCard}>
               <View style={styles.statusRow}>
                 <Ionicons name="sparkles" size={16} color={colors.accent} style={{ marginRight: 8 }} />
                 <Text style={styles.statusNotice}>
-                  Google Gemini Multimodal Vision AI is analyzing visible text, form elements, and alerts.
+                  You can keep waiting or cancel to return to your screenshot.
                 </Text>
               </View>
             </View>
 
             <TouchableOpacity
               onPress={handleReturnToPreview}
+              accessibilityRole="button"
               activeOpacity={0.7}
               style={styles.cancelButton}
             >
@@ -188,7 +136,7 @@ export default function AnalyzingScreen() {
             <View style={styles.buttonStack}>
               <PrimaryButton
                 title="Retry Analysis"
-                onPress={handleRetry}
+                onPress={() => setAttempt((value) => value + 1)}
                 icon="refresh"
                 size="lg"
                 style={{ marginBottom: spacing.md }}
