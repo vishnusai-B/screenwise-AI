@@ -29,6 +29,7 @@ import { Platform } from 'react-native';
 import { ImportantItem, RecommendedStep, LanguageCode } from '../types';
 import { SUPPORTED_LANGUAGES, SupportedLanguageCode, getLanguageDefinition } from '../constants/languages';
 import { ChatService } from '../services/chatService';
+import { getDisplayedLanguage, getExplanationVoices } from '../utils/explanationLanguage';
 
 export default function ResultsScreen() {
   const router = useRouter();
@@ -223,19 +224,39 @@ export default function ResultsScreen() {
   // Determine current display data (Translated or English)
   const cachedTranslatedData = currentLanguage !== 'en' ? getCachedTranslation(activeMode, currentLanguage) : undefined;
   const currentData = cachedTranslatedData || baseEnglishData;
+  const displayedLanguage = getDisplayedLanguage(currentLanguage, Boolean(cachedTranslatedData));
+  const displayedLangDef = getLanguageDefinition(displayedLanguage);
+  const { matchingVoices, preferredVoice, voiceFor } = getExplanationVoices(
+    availableVoices, displayedLanguage, selectedVoice
+  );
+  const narration = { language: displayedLangDef.bcp47, voice: voiceFor(selectedVoice) };
 
-  const currentLangDef = getLanguageDefinition(currentLanguage);
+  // The user can start listening to fallback text while a translation or simplification is pending.
+  const displayedVersion = `${analysisGenerationId}:${isDisplayingSimple}:${displayedLanguage}`;
+  const priorDisplayedVersion = useRef(displayedVersion);
+  useEffect(() => {
+    if (priorDisplayedVersion.current === displayedVersion) return;
+    priorDisplayedVersion.current = displayedVersion;
+    if (!speakingSection || (speechState !== 'speaking' && speechState !== 'paused')) return;
 
-  // Determine whether current language has a dedicated voice on the device
-  const hasVoiceForCurrentLanguage =
-    currentLanguage === 'en' ||
-    availableVoices.some(
-      (v) => v.language && v.language.toLowerCase().startsWith(currentLangDef.code)
-    );
+    let cancelled = false;
+    void SpeechService.stopSpeech().then(() => {
+      if (!cancelled) {
+        setSpeechState('idle');
+        setSpeakingSection(null);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [displayedVersion, speakingSection, speechState]);
+
+  // A Simple translation must use a Simple source, even if Original text is visible while loading.
+  const canTranslate = !isTranslating && (
+    selectedLanguageForTranslation === 'en' || activeMode !== 'simple' || isDisplayingSimple
+  );
 
   // Translation Handlers (Phase 7)
   const handleTranslate = async () => {
-    if (!baseEnglishData) return;
+    if (!baseEnglishData || !canTranslate) return;
 
     // If English selected, just set currentLanguage to 'en'
     if (selectedLanguageForTranslation === 'en') {
@@ -261,8 +282,6 @@ export default function ResultsScreen() {
       setCurrentLanguage(selectedLanguageForTranslation);
       return;
     }
-
-    if (isTranslating) return;
 
     try {
       setIsTranslating(true);
@@ -317,29 +336,10 @@ export default function ResultsScreen() {
     setSpeakingSection('all');
     setSpeechState('speaking');
 
-    // Speech language is driven by the currently displayed explanation language
-    const speechLanguage = currentLangDef.bcp47;
-
-    // Check if device has a voice matching the target language when not English
-    let voiceToUse = selectedVoice;
-    if (currentLanguage !== 'en' && availableVoices.length > 0) {
-      const langPrefix = currentLangDef.code;
-      const matchingVoice = availableVoices.find(
-        (v) => v.language && v.language.toLowerCase().startsWith(langPrefix)
-      );
-      if (matchingVoice) {
-        voiceToUse = matchingVoice.identifier;
-      } else {
-        // If voice for non-English language is missing, inform user softly
-        console.warn(`[SpeechService] Notice: No dedicated voice found for ${currentLangDef.name}. Using system default.`);
-      }
-    }
-
     await SpeechService.speakText(textToSpeak, {
       rate: speechRate,
       pitch: speechPitch,
-      voice: voiceToUse,
-      language: speechLanguage,
+      ...narration,
       onStart: () => {
         setSpeechState('speaking');
       },
@@ -389,26 +389,10 @@ export default function ResultsScreen() {
     setSpeakingSection(section);
     setSpeechState('speaking');
 
-    // Speech language is driven by the currently displayed explanation language
-    const speechLanguage = currentLangDef.bcp47;
-
-    // Check if device has a voice matching the target language when not English
-    let voiceToUse = selectedVoice;
-    if (currentLanguage !== 'en' && availableVoices.length > 0) {
-      const langPrefix = currentLangDef.code;
-      const matchingVoice = availableVoices.find(
-        (v) => v.language && v.language.toLowerCase().startsWith(langPrefix)
-      );
-      if (matchingVoice) {
-        voiceToUse = matchingVoice.identifier;
-      }
-    }
-
     await SpeechService.speakText(textToSpeak, {
       rate: speechRate,
       pitch: speechPitch,
-      voice: voiceToUse,
-      language: speechLanguage,
+      ...narration,
       onStart: () => {
         setSpeechState('speaking');
       },
@@ -442,7 +426,7 @@ export default function ResultsScreen() {
       await SpeechService.speakText(textToSpeak, {
         rate,
         pitch: speechPitch,
-        voice: selectedVoice,
+        ...narration,
         onStart: () => setSpeechState('speaking'),
         onDone: () => {
           setSpeechState('done');
@@ -469,7 +453,7 @@ export default function ResultsScreen() {
       await SpeechService.speakText(textToSpeak, {
         rate: speechRate,
         pitch,
-        voice: selectedVoice,
+        ...narration,
         onStart: () => setSpeechState('speaking'),
         onDone: () => {
           setSpeechState('done');
@@ -497,7 +481,8 @@ export default function ResultsScreen() {
       await SpeechService.speakText(textToSpeak, {
         rate: speechRate,
         pitch: speechPitch,
-        voice: voiceIdentifier,
+        language: displayedLangDef.bcp47,
+        voice: voiceFor(voiceIdentifier),
         onStart: () => setSpeechState('speaking'),
         onDone: () => {
           setSpeechState('done');
@@ -660,6 +645,7 @@ export default function ResultsScreen() {
     setSpeakingSection(null);
     setSpeakingChatMsgId(msgId);
 
+    const currentLangDef = getLanguageDefinition(currentLanguage);
     const speechLanguage = currentLangDef.bcp47;
 
     let voiceToUse = selectedVoice;
@@ -887,7 +873,7 @@ export default function ResultsScreen() {
               <Ionicons name="language" size={16} color={colors.primary} style={{ marginRight: 6 }} />
               <Text style={styles.translationCardHeading}>EXPLANATION LANGUAGE</Text>
             </View>
-            {currentLanguage !== 'en' && (
+            {displayedLanguage !== 'en' && (
               <TouchableOpacity
                 onPress={handleViewOriginal}
                 style={styles.viewOriginalBtn}
@@ -921,11 +907,10 @@ export default function ResultsScreen() {
 
             <TouchableOpacity
               onPress={handleTranslate}
-              disabled={isTranslating}
+              disabled={!canTranslate}
               style={[
                 styles.translateActionBtn,
-                (isTranslating || (selectedLanguageForTranslation === currentLanguage && !cachedTranslatedData)) &&
-                  styles.translateActionBtnDisabled,
+                !canTranslate && styles.translateActionBtnDisabled,
               ]}
               activeOpacity={0.8}
             >
@@ -949,7 +934,7 @@ export default function ResultsScreen() {
             <View style={styles.languagesGrid}>
               {SUPPORTED_LANGUAGES.map((lang) => {
                 const isSelected = selectedLanguageForTranslation === lang.code;
-                const isCurrentActive = currentLanguage === lang.code;
+                const isCurrentActive = displayedLanguage === lang.code;
                 return (
                   <TouchableOpacity
                     key={lang.code}
@@ -989,14 +974,12 @@ export default function ResultsScreen() {
           )}
 
           {/* Translation Status Notice */}
-          {currentLanguage !== 'en' && (
-            <View style={styles.translatedBadgeRow}>
-              <Ionicons name="checkmark-done" size={13} color={colors.success} style={{ marginRight: 4 }} />
-              <Text style={styles.translatedBadgeText}>
-                Showing {currentLangDef.nativeName} ({currentLangDef.name}) explanation
-              </Text>
-            </View>
-          )}
+          <View style={styles.translatedBadgeRow}>
+            <Ionicons name="language" size={13} color={colors.success} style={{ marginRight: 4 }} />
+            <Text style={styles.translatedBadgeText}>
+              Showing {displayedLanguage === 'en' ? 'English' : `${displayedLangDef.nativeName} (${displayedLangDef.name})`} explanation
+            </Text>
+          </View>
 
           {/* Translation Error Banner */}
           {translationError && (
@@ -1126,7 +1109,7 @@ export default function ResultsScreen() {
             </View>
 
             {/* Voice Dropdown / Indicator */}
-            {availableVoices.length > 0 ? (
+            {matchingVoices.length > 0 ? (
               <TouchableOpacity
                 onPress={() => setShowVoicePicker(!showVoicePicker)}
                 style={styles.voicePickerToggleBtn}
@@ -1134,9 +1117,7 @@ export default function ResultsScreen() {
               >
                 <Ionicons name="person-outline" size={13} color={colors.primary} style={{ marginRight: 4 }} />
                 <Text style={styles.voicePickerToggleText} numberOfLines={1}>
-                  {selectedVoice
-                    ? availableVoices.find((v) => v.identifier === selectedVoice)?.name || 'Device Voice'
-                    : 'Default Voice'}
+                  {preferredVoice?.name || 'Default Voice'}
                 </Text>
                 <Ionicons
                   name={showVoicePicker ? 'chevron-up' : 'chevron-down'}
@@ -1154,20 +1135,20 @@ export default function ResultsScreen() {
           </View>
 
           {/* Voice Dropdown List (if expanded) */}
-          {showVoicePicker && availableVoices.length > 0 && (
+          {showVoicePicker && matchingVoices.length > 0 && (
             <View style={styles.voiceDropdownMenu}>
               <TouchableOpacity
                 style={[
                   styles.voiceMenuItem,
-                  !selectedVoice && styles.voiceMenuItemActive,
+                  !preferredVoice && styles.voiceMenuItemActive,
                 ]}
                 onPress={() => handleSelectVoice(undefined)}
               >
-                <Text style={[styles.voiceMenuText, !selectedVoice && styles.voiceMenuTextActive]}>
+                <Text style={[styles.voiceMenuText, !preferredVoice && styles.voiceMenuTextActive]}>
                   Device Default (Recommended)
                 </Text>
               </TouchableOpacity>
-              {availableVoices.slice(0, 5).map((v) => (
+              {matchingVoices.slice(0, 5).map((v) => (
                 <TouchableOpacity
                   key={v.identifier}
                   style={[
@@ -1191,11 +1172,11 @@ export default function ResultsScreen() {
           )}
 
           {/* Missing Language Voice Notice (Task 4) */}
-          {!hasVoiceForCurrentLanguage && (
+          {displayedLanguage !== 'en' && !matchingVoices.length && (
             <View style={styles.voiceMissingWarningBox}>
               <Ionicons name="alert-circle-outline" size={14} color="#B45309" style={{ marginRight: 6 }} />
               <Text style={styles.voiceMissingWarningText}>
-                Your device does not currently have a dedicated {currentLangDef.nativeName} ({currentLangDef.name}) text-to-speech voice installed. Audio playback will use the system default synthesizer, or you can read the explanation on screen.
+                No dedicated {displayedLangDef.name} voice was found. Your device will try its default voice.
               </Text>
             </View>
           )}
